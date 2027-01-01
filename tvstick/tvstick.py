@@ -4,6 +4,7 @@ tvstick.py - diagnostico e ajustes leves para TV Stick Android, via ADB pelo Wi-
 
 Uso (troque o IP pelo do seu Stick):
   python tvstick.py 192.168.0.50 diagnostico
+  python tvstick.py 192.168.0.50 usb
   python tvstick.py 192.168.0.50 monitorar --minutos 60
   python tvstick.py 192.168.0.50 melhorar
   python tvstick.py 192.168.0.50 apps
@@ -271,6 +272,146 @@ def diagnostico(alvo, _):
     print(f"\nRelatorio salvo em: {arq.resolve()}")
 
 
+# Classe USB -> o que costuma ser, em linguagem simples.
+CLASSES_USB = {
+    "01": "audio", "02": "comunicacao/rede", "03": "controle, teclado, mouse ou receptor",
+    "06": "camera/imagem", "07": "impressora", "08": "armazenamento (pendrive/HD)",
+    "09": "hub", "0a": "comunicacao/dados", "0e": "camera de video",
+    "e0": "sem fio (Bluetooth)", "ef": "varias funcoes", "ff": "especifico do fabricante (muitas vezes o Wi-Fi interno)",
+}
+
+LER_USB = ('for d in /sys/bus/usb/devices/*; do [ -f "$d/idVendor" ] || continue; '
+           'echo "@@${d##*/}"; for f in manufacturer product idVendor idProduct speed bMaxPower bDeviceClass; do '
+           '[ -r "$d/$f" ] && echo "$f=$(cat "$d/$f" 2>/dev/null)"; done; '
+           'echo "iface=$(cat "$d"/*:1.0/bInterfaceClass 2>/dev/null | head -n 1)"; done; true')
+LER_ENERGIA = ('for p in /sys/class/power_supply/*; do [ -d "$p" ] || continue; echo "@@${p##*/}"; '
+               'for f in type online present status health voltage_now voltage_max current_now current_max; do '
+               '[ -r "$p/$f" ] && echo "$f=$(cat "$p/$f" 2>/dev/null)"; done; done; true')
+LER_KERNEL = ("(dmesg 2>/dev/null || logcat -d -b kernel 2>/dev/null) | "
+              "grep -iE 'under-?volt|brown-?out|low.?volt|vbus|over-?current|usb [0-9.-]+: (new |usb disconnect)' "
+              "| tail -n 40; true")
+
+
+def blocos(saida):
+    """Converte '@@nome' + linhas 'chave=valor' em {nome: {chave: valor}}."""
+    itens, atual = {}, None
+    for linha in saida.splitlines():
+        linha = linha.strip()
+        if linha.startswith("@@"):
+            atual = itens.setdefault(linha[2:], {})
+        elif atual is not None and "=" in linha:
+            chave, _, valor = linha.partition("=")
+            atual[chave.strip()] = valor.strip()
+    return itens
+
+
+def em_unidade(valor, unidade):
+    """O kernel informa microvolts/microamperes. Devolve '5.02 V' ou '' se nao der."""
+    try:
+        n = int(valor)
+    except (TypeError, ValueError):
+        return ""
+    return f"{n / 1_000_000:.2f} {unidade}" if abs(n) >= 1000 else f"{n} {unidade}?"
+
+
+def usb(alvo, _):
+    linhas, alertas = [], []
+
+    # 1. Dispositivos ligados ao barramento USB do Stick
+    dispositivos = blocos(tenta(alvo, LER_USB, 20))
+    externos = {n: d for n, d in dispositivos.items() if d.get("idVendor", "").lower() != "1d6b"}
+    linhas.append("== DISPOSITIVOS USB NO STICK ==")
+    if not dispositivos:
+        linhas.append("  (o aparelho nao deixa ler a lista de USB)")
+    elif not externos:
+        linhas.append("  Nenhum dispositivo, so as portas (hubs internos).")
+    for nome, d in sorted(externos.items()):
+        classe = d.get("bDeviceClass", "").lower()
+        if classe in ("", "00"):
+            classe = d.get("iface", "").lower()
+        descricao = " ".join(x for x in (d.get("manufacturer", ""), d.get("product", "")) if x) or "(sem nome)"
+        linhas.append(f"  [{nome}] {descricao}")
+        linhas.append(f"      ID {d.get('idVendor', '?')}:{d.get('idProduct', '?')} | "
+                      f"tipo: {CLASSES_USB.get(classe, 'desconhecido (' + (classe or '?') + ')')} | "
+                      f"velocidade: {d.get('speed', '?')} Mb/s | pede ate: {d.get('bMaxPower', '?')}")
+    if dispositivos:
+        linhas.append(f"  Portas/hubs internos: {len(dispositivos) - len(externos)}")
+    linhas.append("  Dica: procure o ID (ex.: 1a2b:3c4d) na internet para saber exatamente o que e.")
+
+    # 2. Alimentacao que o proprio aparelho enxerga
+    linhas.append("\n== ALIMENTACAO (o que o Stick informa) ==")
+    fontes = blocos(tenta(alvo, LER_ENERGIA, 20))
+    if not fontes:
+        linhas.append("  O aparelho nao informa a alimentacao (comum em TV Stick).")
+    for nome, f in sorted(fontes.items()):
+        partes = [f"tipo {f.get('type', '?')}"]
+        if "online" in f:
+            partes.append("ligada" if f["online"] == "1" else "desligada")
+        for chave, rotulo, un in (("voltage_now", "tensao", "V"), ("current_now", "corrente", "A"),
+                                  ("current_max", "corrente max", "A")):
+            v = em_unidade(f.get(chave), un)
+            if v:
+                partes.append(f"{rotulo} {v}")
+        if f.get("health"):
+            partes.append(f"estado {f['health']}")
+        linhas.append(f"  {nome}: " + ", ".join(partes))
+        try:
+            volts = int(f.get("voltage_now", "")) / 1_000_000
+            if f.get("online") == "1" and 1 < volts < 4.75:
+                alertas.append(f"{nome} informa {volts:.2f} V, abaixo dos 4,75 V minimos da USB")
+        except ValueError:
+            pass
+        if f.get("health", "").lower() in ("overvoltage", "dead", "unspecified failure", "cold", "overheat"):
+            alertas.append(f"{nome} informa estado '{f['health']}'")
+
+    # 3. Sinais no registro do sistema
+    linhas.append("\n== SINAIS DE PROBLEMA NO REGISTRO DO SISTEMA ==")
+    kernel = tenta(alvo, LER_KERNEL, 30)
+    registro = [l for l in kernel.splitlines() if l.strip() and not l.startswith("(")]
+    if not registro:
+        linhas.append("  Nada encontrado (ou o aparelho nao deixa ler o registro do kernel).")
+    else:
+        linhas.extend("  " + l for l in registro)
+        quedas = sum("disconnect" in l.lower() for l in registro)
+        if any(re.search(r"under-?volt|brown-?out|low.?volt", l, re.I) for l in registro):
+            alertas.append("o sistema registrou SUBTENSAO (falta de energia)")
+        if any(re.search(r"over-?current", l, re.I) for l in registro):
+            alertas.append("o sistema registrou SOBRECORRENTE: algum dispositivo USB puxa energia demais")
+        if quedas >= 3:
+            alertas.append(f"{quedas} desconexoes USB registradas: dispositivo caindo e voltando")
+
+    # 4. Modo da porta USB e armazenamento
+    linhas.append("\n== PORTA USB E ARMAZENAMENTO ==")
+    for cmd in ("dumpsys usb | grep -iE 'connected|functions|power.?role|data.?role' | head -n 15; true",
+                "sm list-volumes all 2>/dev/null; true"):
+        linhas.extend("  " + l for l in tenta(alvo, cmd, 20).splitlines())
+
+    # 5. Lado do computador
+    linhas.append("\n== NO COMPUTADOR (adb devices -l) ==")
+    try:
+        lista = adb("devices", "-l", tempo=10).splitlines()[1:]
+        linhas.extend("  " + l for l in lista if l.strip())
+        if any(alvo not in l and " device " in f"{l} " for l in lista):
+            linhas.append("  Ha outro aparelho conectado ao ADB (talvez o mesmo Stick pelo cabo).")
+    except ErroADB as e:
+        linhas.append(f"  (falhou: {e})")
+
+    linhas.append("\n== CONCLUSAO ==")
+    if alertas:
+        linhas.extend("  [!] " + a for a in alertas)
+    else:
+        linhas.append("  Nenhum sinal de problema de USB ou energia nas leituras disponiveis.")
+    linhas.append("  Atencao: quase nenhum Stick mede a energia que recebe da TV. Nao ter alerta aqui")
+    linhas.append("  NAO prova que a alimentacao esta boa. O teste decisivo continua sendo o 'monitorar'")
+    linhas.append("  ligado na USB da TV e depois no carregador de tomada.")
+
+    texto = "\n".join(linhas)
+    arq = PASTA / f"usb-{carimbo()}.txt"
+    arq.write_text(texto, encoding="utf-8")
+    print(texto)
+    print(f"\nRelatorio salvo em: {arq.resolve()}")
+
+
 def monitorar(alvo, args):
     arq = PASTA / f"monitor-{carimbo()}.csv"
     fim = time.monotonic() + args.minutos * 60
@@ -459,7 +600,7 @@ def ler_alvo(texto):
 
 
 def main():
-    acoes = {f.__name__: f for f in (diagnostico, monitorar, melhorar, apps, desativar, desfazer)}
+    acoes = {f.__name__: f for f in (diagnostico, usb, monitorar, melhorar, apps, desativar, desfazer)}
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ip", help="IP do Stick, com porta opcional (padrao 5555)")
     p.add_argument("acao", choices=list(acoes))
